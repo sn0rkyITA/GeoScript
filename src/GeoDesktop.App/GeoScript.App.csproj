@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>GeoScript</AssemblyName>
+    <RootNamespace>GeoDesktop.UI</RootNamespace>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PlatformTarget>x64</PlatformTarget>
+
+    <!-- Generatori di ApplicationConfiguration.Initialize() -->
+    <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
+    <ApplicationVisualStyles>true</ApplicationVisualStyles>
+    <ApplicationUseCompatibleTextRendering>false</ApplicationUseCompatibleTextRendering>
+
+    <!-- Eseguibile minimale e portable. Default: framework-dependent (pochi MB, richiede .NET 8 Desktop Runtime).
+         Per macchine senza .NET: dotnet publish -c Release -p:SelfContained=true (vedi README). -->
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SatelliteResourceLanguages>it</SatelliteResourceLanguages>
+
+    <!-- Il progetto UI non è stato compilato in fase di generazione: i warning non bloccano la build. -->
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <!-- Simboli di debug solo in Release escluso: in Debug servono per vedere lo stack completo. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GeoDesktop.Core\GeoScript.Core.csproj" />
+  </ItemGroup>
+
+  <!-- Configurazione Designer per MainForm -->
+  <ItemGroup>
+    <Compile Update="Views\MainForm.cs" />
+    <Compile Update="Views\MainForm.Designer.cs">
+      <DependentUpon>MainForm.cs</DependentUpon>
+    </Compile>
+  </ItemGroup>
+
+  <!-- Gli script di esempio vengono copiati accanto all'eseguibile (cartella scripts\). -->
+  <ItemGroup>
+    <Content Include="..\..\scripts\**\*" Link="scripts\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="Assets\Icons\*.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

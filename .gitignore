@@ -1,0 +1,11 @@
+bin/
+obj/
+.vs/
+*.user
+publish/
+# Dati generati a runtime dall'applicazione portable
+runtime/
+logs/
+temp/
+icons/
+user_shortcuts.json
