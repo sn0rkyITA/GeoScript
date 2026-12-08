@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using GeoDesktop.Core.Catalog;
@@ -6,24 +7,20 @@ using GeoDesktop.Core.Infrastructure;
 
 namespace GeoDesktop.Core.Environment;
 
-public sealed record DependencyReport(
-    string ScriptId,
-    IReadOnlyList<string> ExternalImports,
-    IReadOnlyList<string> RequiredPackages);
-
 public interface IDependencyAnalyzer
 {
     Task<DependencyReport> AnalyzeAsync(ScriptInfo script, CancellationToken cancellationToken);
 }
 
 /// <summary>
-/// Deduce le dipendenze leggendo i sorgenti .py con il modulo <c>ast</c> del Python embedded:
-/// gli script non vengono modificati e non servono requirements.txt.
+/// Deduce le dipendenze leggendo i sorgenti .py con il modulo <c>ast</c> del Python embedded e
+/// risolvendo import → distribuzione tramite mapping esplicito + metadata del runtime.
 /// </summary>
 public sealed class DependencyAnalyzerService(
     IPythonEnvironmentManager environment,
     IProcessExecutor executor,
-    PackageNameMapper mapper,
+    IPackageManager packages,
+    DependencyMapping mapping,
     IAppLogger logger) : IDependencyAnalyzer
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
@@ -34,9 +31,15 @@ public sealed class DependencyAnalyzerService(
 
     private readonly IPythonEnvironmentManager _environment = environment ?? throw new ArgumentNullException(nameof(environment));
     private readonly IProcessExecutor _executor = executor ?? throw new ArgumentNullException(nameof(executor));
-    private readonly PackageNameMapper _mapper = mapper ?? throw new ArgumentNullException(nameof(mapper));
+    private readonly IPackageManager _packages = packages ?? throw new ArgumentNullException(nameof(packages));
+    private readonly DependencyMapping _mapping = mapping ?? throw new ArgumentNullException(nameof(mapping));
     private readonly IAppLogger _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     private readonly ConcurrentDictionary<string, (string Stamp, DependencyReport Report)> _cache = new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly object _distributionsGate = new();
+    private int _distributionsGeneration = -1;
+    private IReadOnlyDictionary<string, IReadOnlyList<string>> _distributions =
+        new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
 
     public async Task<DependencyReport> AnalyzeAsync(ScriptInfo script, CancellationToken cancellationToken)
     {
@@ -47,12 +50,22 @@ public sealed class DependencyAnalyzerService(
         }
         _environment.SupportScripts.EnsureWritten();
 
-        var files = (script.IsSingleFile ? EnumerateSingleScriptFiles(script) : EnumeratePythonFiles(script.Directory)).ToList();
-        var local = script.IsSingleFile ? CollectSiblingModuleNames(script.Directory) : CollectLocalModuleNames(script.Directory);
+        var files = (script.IsSingleFile
+                ? EnumerateSingleScriptFiles(script)
+                : EnumeratePythonFiles(script.Directory))
+            .ToList();
+        var local = script.IsSingleFile
+            ? CollectSiblingModuleNames(script.Directory)
+            : CollectLocalModuleNames(script.Directory);
 
-        // I nomi locali entrano nel timbro: aggiungere un file affiancato che lo script importa cambia il risultato.
-        var stamp = ComputeStamp(files) + "||" + string.Join(',', local.Order(StringComparer.Ordinal));
-        if (_cache.TryGetValue(script.Id, out var cached) && cached.Stamp == stamp) return cached.Report;
+        var stamp = ComputeStamp(files)
+                    + "||locals:" + ComputeLocalContentStamp(script, local)
+                    + "||map:" + _mapping.VersionHash
+                    + "||runtime:" + RuntimeFingerprint()
+                    + "||inst:" + _packages.InstallGeneration;
+
+        if (_cache.TryGetValue(script.Id, out var cached) && cached.Stamp == stamp)
+            return cached.Report;
 
         var report = files.Count == 0
             ? new DependencyReport(script.Id, [], [])
@@ -81,19 +94,123 @@ public sealed class DependencyAnalyzerService(
             _logger.Warn($"Analisi AST: {error.File}: {error.Message}");
         }
 
-        var stdlib = new HashSet<string>(output.Stdlib, StringComparer.Ordinal);
-        var external = output.Imports
-            .Where(name => !stdlib.Contains(name) && !local.Contains(name))
-            .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        var packages = external
-            .Select(_mapper.Map)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
+        var external = output.External
+            .Where(name => !local.Contains(name))
             .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        _logger.Info($"Dipendenze di '{script.Id}': {(packages.Count == 0 ? "(nessuna)" : string.Join(", ", packages))}");
-        return new DependencyReport(script.Id, external, packages);
+        var distributions = await GetDistributionsAsync(ct).ConfigureAwait(false);
+        var required = new List<RequiredDependency>();
+        var unresolved = new List<string>();
+
+        foreach (var importName in external)
+        {
+            var resolution = _mapping.Resolve(importName, distributions);
+            switch (resolution.Outcome)
+            {
+                case MappingOutcome.Mapped:
+                    _logger.Info(
+                        $"[dep] script={script.Id} import={importName} dist={resolution.Distribution} " +
+                        $"req={resolution.MinVersion ?? "*"} outcome=mapped");
+                    required.Add(new RequiredDependency(
+                        script.Id, importName, resolution.Distribution, resolution.MinVersion, null, resolution.Outcome));
+                    break;
+
+                case MappingOutcome.AlreadyInstalled:
+                    _logger.Info(
+                        $"[dep] script={script.Id} import={importName} dist={resolution.Distribution} outcome=already-installed");
+                    required.Add(new RequiredDependency(
+                        script.Id, importName, resolution.Distribution, null, null, resolution.Outcome));
+                    break;
+
+                case MappingOutcome.IdentityAssumed:
+                    _logger.Info(
+                        $"[dep] script={script.Id} import={importName} dist={resolution.Distribution} outcome=identity-assumed " +
+                        "(nome import = nome distribuzione; verifica post-install obbligatoria)");
+                    required.Add(new RequiredDependency(
+                        script.Id, importName, resolution.Distribution, null, null, resolution.Outcome));
+                    break;
+
+                default:
+                    _logger.Warn(
+                        $"[dep] script={script.Id} import={importName} outcome=unmapped " +
+                        "(namespace protetto o nome non valido: aggiungere a package_map.json)");
+                    unresolved.Add(importName);
+                    break;
+            }
+        }
+
+        _logger.Info(
+            $"[dep] script={script.Id} externals={external.Count} resolved={required.Count} unresolved={unresolved.Count}");
+        return new DependencyReport(script.Id, required, unresolved);
+    }
+
+    private async Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> GetDistributionsAsync(CancellationToken ct)
+    {
+        var currentGeneration = _packages.InstallGeneration;
+        lock (_distributionsGate)
+        {
+            if (_distributionsGeneration == currentGeneration) return _distributions;
+        }
+
+        _environment.SupportScripts.EnsureWritten();
+        var result = await _executor.RunAsync(
+            new ProcessSpec(_environment.PythonExecutablePath, [_environment.SupportScripts.DistributionsPath]),
+            ct).ConfigureAwait(false);
+        if (!result.Succeeded)
+        {
+            _logger.Warn($"Impossibile leggere packages_distributions(): {result.StandardError.Trim()}");
+            return _distributions;
+        }
+
+        var raw = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(result.StandardOutput, JsonOptions)
+                  ?? [];
+        var map = raw.ToDictionary(
+            p => p.Key,
+            p => (IReadOnlyList<string>)p.Value,
+            StringComparer.Ordinal);
+        lock (_distributionsGate)
+        {
+            _distributions = map;
+            _distributionsGeneration = currentGeneration;
+        }
+        return map;
+    }
+
+    private string RuntimeFingerprint()
+    {
+        var exe = _environment.PythonExecutablePath;
+        if (!File.Exists(exe)) return "missing";
+        var info = new FileInfo(exe);
+        return $"{info.Length}:{info.LastWriteTimeUtc.Ticks}";
+    }
+
+    private static string ComputeStamp(IEnumerable<string> files) =>
+        string.Join('|', files.Order(StringComparer.OrdinalIgnoreCase).Select(f =>
+        {
+            var info = new FileInfo(f);
+            return $"{f}:{info.Length}:{info.LastWriteTimeUtc.Ticks}";
+        }));
+
+    private static string ComputeLocalContentStamp(ScriptInfo script, HashSet<string> local)
+    {
+        // Include il contenuto (non solo i nomi) dei moduli locali: se un file locale aggiunge un import,
+        // la cache va invalidata anche se il nome del modulo non cambia.
+        var builder = new StringBuilder();
+        foreach (var name in local.Order(StringComparer.Ordinal))
+        {
+            builder.Append(name).Append(';');
+        }
+        if (Directory.Exists(script.Directory))
+        {
+            foreach (var file in Directory.EnumerateFiles(script.Directory, "*.py", SearchOption.TopDirectoryOnly)
+                         .Order(StringComparer.OrdinalIgnoreCase))
+            {
+                var info = new FileInfo(file);
+                builder.Append(file).Append(':').Append(info.Length).Append(':').Append(info.LastWriteTimeUtc.Ticks).Append(';');
+            }
+        }
+        return builder.ToString();
     }
 
     private static IEnumerable<string> EnumeratePythonFiles(string root)
@@ -111,57 +228,40 @@ public sealed class DependencyAnalyzerService(
         }
     }
 
-    /// <summary>
-    /// Script singolo (sezione speciale): solo l'entry-point più i moduli di supporto '_*.py' della stessa cartella.
-    /// Gli altri .py affiancati sono script indipendenti e NON vengono analizzati (i loro pacchetti non vanno installati).
-    /// </summary>
     private static IEnumerable<string> EnumerateSingleScriptFiles(ScriptInfo script)
     {
         yield return script.EntryPoint;
         foreach (var file in Directory.EnumerateFiles(script.Directory, "_*.py"))
         {
-            if (string.Equals(Path.GetExtension(file), ".py", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(file, script.EntryPoint, StringComparison.OrdinalIgnoreCase))
-            {
+            if (!string.Equals(file, script.EntryPoint, StringComparison.OrdinalIgnoreCase))
                 yield return file;
-            }
         }
     }
 
-    /// <summary>Nomi locali di uno script singolo: ogni .py e ogni sottocartella al primo livello (non sono pacchetti PyPI).</summary>
     private static HashSet<string> CollectSiblingModuleNames(string directory)
     {
         var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (var file in Directory.EnumerateFiles(directory, "*.py"))
-        {
             names.Add(Path.GetFileNameWithoutExtension(file));
-        }
-        foreach (var dir in Directory.EnumerateDirectories(directory)) names.Add(Path.GetFileName(dir));
+        foreach (var dir in Directory.EnumerateDirectories(directory))
+            names.Add(Path.GetFileName(dir));
         return names;
     }
 
-    /// <summary>Nomi di moduli/pacchetti locali: file .py e cartelle presenti nella cartella dello script.</summary>
     private static HashSet<string> CollectLocalModuleNames(string root)
     {
         var names = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var file in EnumeratePythonFiles(root)) names.Add(Path.GetFileNameWithoutExtension(file));
+        foreach (var file in EnumeratePythonFiles(root))
+            names.Add(Path.GetFileNameWithoutExtension(file));
         foreach (var dir in Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories))
-        {
             names.Add(Path.GetFileName(dir));
-        }
         return names;
     }
-
-    private static string ComputeStamp(IEnumerable<string> files) =>
-        string.Join('|', files.Order(StringComparer.OrdinalIgnoreCase).Select(f =>
-        {
-            var info = new FileInfo(f);
-            return $"{f}:{info.Length}:{info.LastWriteTimeUtc.Ticks}";
-        }));
 
     private sealed class AstOutput
     {
         [JsonPropertyName("imports")] public List<string> Imports { get; set; } = [];
+        [JsonPropertyName("external")] public List<string> External { get; set; } = [];
         [JsonPropertyName("stdlib")] public List<string> Stdlib { get; set; } = [];
         [JsonPropertyName("errors")] public List<AstError> Errors { get; set; } = [];
     }

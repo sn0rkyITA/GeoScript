@@ -1,22 +1,16 @@
+using System.Collections.Concurrent;
 using GeoDesktop.Core.Catalog;
 using GeoDesktop.Core.Infrastructure;
 
 namespace GeoDesktop.Core.Environment;
 
-public sealed record ProvisioningResult(
-    string ScriptId,
-    IReadOnlyList<string> Required,
-    IReadOnlyList<string> Installed,
-    IReadOnlyList<PackageInstallResult> Failed)
-{
-    /// <summary>True se tutte le dipendenze sono presenti (già in cache o installate ora).</summary>
-    public bool IsSatisfied => Failed.Count == 0;
-}
-
 public interface IDependencyProvisioner
 {
-    /// <summary>Analizza lo script e installa in anticipo i pacchetti mancanti. Con rete assente non solleva: restituisce i fallimenti.</summary>
-    Task<ProvisioningResult> ProvisionAsync(ScriptInfo script, IProgress<string>? progress, CancellationToken cancellationToken);
+    Task<ProvisioningResult> ProvisionAsync(
+        ScriptInfo script,
+        ProvisioningMode mode,
+        IProgress<string>? progress,
+        CancellationToken cancellationToken);
 }
 
 public sealed class DependencyProvisioner(
@@ -28,19 +22,83 @@ public sealed class DependencyProvisioner(
     private readonly IPackageManager _packages = packages ?? throw new ArgumentNullException(nameof(packages));
     private readonly IAppLogger _logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
-    public async Task<ProvisioningResult> ProvisionAsync(ScriptInfo script, IProgress<string>? progress, CancellationToken cancellationToken)
+    // scriptId -> InstallGeneration al momento dell'ultima verifica riuscita.
+    private readonly ConcurrentDictionary<string, int> _verifiedGeneration = new(StringComparer.OrdinalIgnoreCase);
+
+    public async Task<ProvisioningResult> ProvisionAsync(
+        ScriptInfo script, ProvisioningMode mode, IProgress<string>? progress, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(script);
-        var report = await _analyzer.AnalyzeAsync(script, cancellationToken).ConfigureAwait(false);
-        var missing = await _packages.GetMissingAsync(report.RequiredPackages, cancellationToken).ConfigureAwait(false);
-        if (missing.Count == 0) return new ProvisioningResult(script.Id, report.RequiredPackages, [], []);
 
-        _logger.Info($"'{script.Id}': pacchetti mancanti: {string.Join(", ", missing)}");
-        var results = await _packages.InstallAsync(missing, progress, cancellationToken).ConfigureAwait(false);
-        return new ProvisioningResult(
+        var report = await _analyzer.AnalyzeAsync(script, cancellationToken).ConfigureAwait(false);
+
+        if (mode == ProvisioningMode.AnalyzeOnly)
+        {
+            return new ProvisioningResult(
+                script.Id, report.Required, [], [], [], report.UnresolvedImports, []);
+        }
+
+        var missing = await _packages.GetMissingAsync(report.Required, cancellationToken).ConfigureAwait(false);
+
+        var alreadyPresent = report.Required
+            .Where(r => r.Distribution is not null &&
+                        !missing.Any(m => string.Equals(
+                            PackageNames.Normalize(m.Package),
+                            PackageNames.Normalize(r.Distribution),
+                            StringComparison.OrdinalIgnoreCase)))
+            .Select(r => r.Distribution!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        IReadOnlyList<PackageInstallResult> installResults = [];
+        if (missing.Count > 0)
+        {
+            _logger.Info(
+                $"[dep] script={script.Id} missing={string.Join(", ", missing.Select(m => m.ToRequirementSpec()))}");
+            installResults = await _packages
+                .InstallAsync(missing, progress, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        // La verifica ha senso solo se TUTTO è andato a buon fine:
+        // niente install fallite e niente import irrisolti. Altrimenti aggiunge solo rumore.
+        IReadOnlyList<NamespaceConflict> conflicts = [];
+        var allInstallsOk = installResults.All(r => r.Succeeded);
+        if (mode == ProvisioningMode.Full
+            && allInstallsOk
+            && report.UnresolvedImports.Count == 0
+            && ShouldVerify(script.Id))
+        {
+            conflicts = await _packages
+                .VerifyImportsAsync(report.Required, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (conflicts.Count == 0)
+            {
+                _verifiedGeneration[script.Id] = _packages.InstallGeneration;
+            }
+        }
+
+        var result = new ProvisioningResult(
             script.Id,
-            report.RequiredPackages,
-            results.Where(r => r.Succeeded).Select(r => r.Package).ToList(),
-            results.Where(r => !r.Succeeded).ToList());
+            report.Required,
+            alreadyPresent,
+            installResults.Where(r => r.Succeeded).ToList(),
+            installResults.Where(r => !r.Succeeded).ToList(),
+            report.UnresolvedImports,
+            conflicts);
+
+        _logger.Info(
+            $"[dep] script={script.Id} required={result.Required.Count} already={result.AlreadyPresent.Count} " +
+            $"installed={result.Installed.Count} failed={result.Failed.Count} " +
+            $"unresolved={result.UnresolvedImports.Count} conflicts={result.Conflicts.Count} satisfied={result.IsSatisfied}");
+
+        return result;
+    }
+
+    private bool ShouldVerify(string scriptId)
+    {
+        if (!_verifiedGeneration.TryGetValue(scriptId, out var generation)) return true;
+        return generation != _packages.InstallGeneration;
     }
 }

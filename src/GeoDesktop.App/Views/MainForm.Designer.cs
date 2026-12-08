@@ -62,9 +62,9 @@ partial class MainForm
         // _quickLaunch
         // 
         _quickLaunch.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-        _quickLaunch.Location = new Point(269, 27);
+        _quickLaunch.Location = new Point(273, 27);
         _quickLaunch.Name = "_quickLaunch";
-        _quickLaunch.Size = new Size(847, 457);
+        _quickLaunch.Size = new Size(843, 457);
         _quickLaunch.TabIndex = 2;
         // 
         // _topPanel

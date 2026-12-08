@@ -6,10 +6,6 @@ using GeoDesktop.Core.Infrastructure;
 
 namespace GeoDesktop.Core.Presentation;
 
-/// <summary>
-/// Presenter della finestra principale (pattern MVP): orchestra bootstrap, catalogo, Avvio Veloce ed esecuzione.
-/// Va creato e usato dal thread UI: le continuazioni dopo <c>await</c> restano sul thread UI.
-/// </summary>
 public sealed class MainPresenter : IDisposable
 {
     private readonly IMainView _view;
@@ -73,8 +69,6 @@ public sealed class MainPresenter : IDisposable
         _shortcuts.Changed += OnShortcutsChanged;
     }
 
-    // ---------------------------------------------------------------- avvio
-
     public async Task InitializeAsync()
     {
         _view.SetBusy(true);
@@ -113,10 +107,7 @@ public sealed class MainPresenter : IDisposable
             _view.SetStatus("Runtime Python pronto");
             return true;
         }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
             _logger.Error("Runtime Python non disponibile.", ex);
@@ -155,6 +146,10 @@ public sealed class MainPresenter : IDisposable
 
     // ------------------------------------------------------- dipendenze
 
+    /// <summary>
+    /// Provisioning opportunistico: solo ANALISI, nessuna installazione.
+    /// Serve a scaldare la cache dell'analizzatore; l'installazione avviene solo prima di eseguire uno script.
+    /// </summary>
     private async Task ProvisionAllAsync()
     {
         if (!_environment.IsRuntimeReady()) return;
@@ -165,21 +160,19 @@ public sealed class MainPresenter : IDisposable
             foreach (var script in _catalog.Scripts)
             {
                 _lifetime.Token.ThrowIfCancellationRequested();
-                _view.SetStatus($"Dipendenze: {script.DisplayName}…");
+                _view.SetStatus($"Analisi dipendenze: {script.DisplayName}…");
                 try
                 {
                     var result = await _provisioner
-                        .ProvisionAsync(script, new DirectProgress<string>(_view.SetStatus), _lifetime.Token)
+                        .ProvisionAsync(script, ProvisioningMode.AnalyzeOnly,
+                            new DirectProgress<string>(_view.SetStatus), _lifetime.Token)
                         .ConfigureAwait(true);
                     ReportFailures(script, result);
                 }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
+                catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
-                    _logger.Error($"Provisioning di '{script.Id}' fallito.", ex);
+                    _logger.Error($"Analisi dipendenze di '{script.Id}' fallita.", ex);
                     _view.AppendConsole($"[{script.DisplayName}] analisi dipendenze fallita: {ex.Message}", ConsoleLineKind.Error);
                 }
             }
@@ -194,10 +187,52 @@ public sealed class MainPresenter : IDisposable
     private void ReportFailures(ScriptInfo script, ProvisioningResult result)
     {
         if (result.IsSatisfied) return;
-        var names = string.Join(", ", result.Failed.Select(f => f.Package));
-        _view.AppendConsole(
-            $"[{script.DisplayName}] dipendenze non installate: {names}. Sarà possibile avviarlo dopo l'installazione (serve la rete).",
-            ConsoleLineKind.Error);
+
+        if (result.UnresolvedImports.Count > 0)
+        {
+            _view.AppendConsole(
+                $"[{script.DisplayName}] import senza mapping: {string.Join(", ", result.UnresolvedImports)}. " +
+                "Aggiungi una voce in package_map.json (es. {\"import_name\": \"distribuzione-pypi\"}).",
+                ConsoleLineKind.Error);
+        }
+
+        foreach (var conflict in result.Conflicts)
+        {
+            _view.AppendConsole(
+                $"[{script.DisplayName}] conflitto di namespace per '{conflict.ImportModule}': " +
+                $"attesa {string.Join(",", conflict.Expected)}, trovata {string.Join(",", conflict.Actual)}.",
+                ConsoleLineKind.Error);
+        }
+
+        if (result.Failed.Count > 0)
+        {
+            var details = string.Join(", ", result.Failed.Select(f =>
+                f.RequiredVersion is null ? f.Package : $"{f.Package}{f.RequiredVersion}"));
+
+            // Se tra le dipendenze richieste c'è qualcuno con identità assunta, il fallimento
+            // è probabilmente dovuto a un nome PyPI diverso dall'import.
+            var identityAssumed = result.Required
+                .Where(r => r.Outcome == MappingOutcome.IdentityAssumed)
+                .Select(r => r.ImportModule)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (identityAssumed.Count > 0)
+            {
+                _view.AppendConsole(
+                    $"[{script.DisplayName}] installazione fallita per: {details}. " +
+                    $"Se il pacchetto ha un nome PyPI diverso dall'import ({string.Join(", ", identityAssumed)}), " +
+                    "aggiungi una voce in package_map.json (es. {\"webview\": \"pywebview\"}).",
+                    ConsoleLineKind.Error);
+            }
+            else
+            {
+                _view.AppendConsole(
+                    $"[{script.DisplayName}] dipendenze non installate: {details}. " +
+                    "L'avvio richiederà l'installazione (serve la rete).",
+                    ConsoleLineKind.Error);
+            }
+        }
     }
 
     // ------------------------------------------------------ esecuzione
@@ -238,13 +273,11 @@ public sealed class MainPresenter : IDisposable
         try
         {
             provisioning = await _provisioner
-                .ProvisionAsync(script, new DirectProgress<string>(_view.SetStatus), _lifetime.Token)
+                .ProvisionAsync(script, ProvisioningMode.Full,
+                    new DirectProgress<string>(_view.SetStatus), _lifetime.Token)
                 .ConfigureAwait(true);
         }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
             _logger.Error($"Preparazione di '{script.Id}' fallita.", ex);
@@ -255,10 +288,8 @@ public sealed class MainPresenter : IDisposable
 
         if (!provisioning.IsSatisfied)
         {
-            var missing = string.Join(", ", provisioning.Failed.Select(f => f.Package));
-            _view.AppendConsole(
-                $"[{script.DisplayName}] avvio annullato: dipendenze mancanti ({missing}). Verifica la connessione di rete.",
-                ConsoleLineKind.Error);
+            ReportFailures(script, provisioning);
+            _view.AppendConsole($"[{script.DisplayName}] avvio annullato.", ConsoleLineKind.Error);
             _view.SetStatus("Pronto");
             return;
         }
@@ -269,7 +300,8 @@ public sealed class MainPresenter : IDisposable
         try
         {
             var result = await _runner.RunAsync(script, null, _lifetime.Token).ConfigureAwait(true);
-            _view.AppendConsole(DescribeResult(script, result), result.Succeeded ? ConsoleLineKind.Info : ConsoleLineKind.Error);
+            _view.AppendConsole(DescribeResult(script, result),
+                result.Succeeded ? ConsoleLineKind.Info : ConsoleLineKind.Error);
         }
         finally
         {
@@ -302,7 +334,7 @@ public sealed class MainPresenter : IDisposable
             RefreshCatalogView();
             ShowShortcuts();
             UpdateUserFolderInfo();
-            RunSafe(ProvisionAllAsync, "Dipendenze");
+            RunSafe(ProvisionAllAsync, "Analisi dipendenze");
         });
 
     private void RefreshCatalogView() => _view.SetScripts(_catalog.Scripts);
@@ -325,10 +357,7 @@ public sealed class MainPresenter : IDisposable
         var editor = ResolveEditor();
         if (editor is null) return;
 
-        try
-        {
-            _editor.Open(editor, script.EntryPoint);
-        }
+        try { _editor.Open(editor, script.EntryPoint); }
         catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException)
         {
             _logger.Error($"Avvio dell'editor '{editor}' fallito.", ex);
@@ -353,10 +382,7 @@ public sealed class MainPresenter : IDisposable
             return null;
         }
 
-        try
-        {
-            _settings.Save(_settings.Current with { EditorPath = picked });
-        }
+        try { _settings.Save(_settings.Current with { EditorPath = picked }); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _logger.Error("Salvataggio di settings.json fallito.", ex);
@@ -373,7 +399,8 @@ public sealed class MainPresenter : IDisposable
         if (_catalog.UserFolder is { } folder && !_catalog.IsUserFolderAvailable)
         {
             _view.AppendConsole(
-                $"Cartella Utente non raggiungibile: {folder}. Gli script al suo interno non sono disponibili; usa Script › Aggiorna catalogo quando torna accessibile.",
+                $"Cartella Utente non raggiungibile: {folder}. Gli script al suo interno non sono disponibili; " +
+                "usa Script › Aggiorna catalogo quando torna accessibile.",
                 ConsoleLineKind.Error);
         }
     }
@@ -384,11 +411,7 @@ public sealed class MainPresenter : IDisposable
         if (chosen is null) return;
 
         var error = UserFolderRules.Validate(_paths, chosen);
-        if (error is not null)
-        {
-            _view.ShowError(error);
-            return;
-        }
+        if (error is not null) { _view.ShowError(error); return; }
         ApplyUserFolder(Path.GetFullPath(chosen));
     }
 
@@ -401,10 +424,7 @@ public sealed class MainPresenter : IDisposable
 
     private void ApplyUserFolder(string? folder)
     {
-        try
-        {
-            _settings.Save(_settings.Current with { UserFolder = folder });
-        }
+        try { _settings.Save(_settings.Current with { UserFolder = folder }); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _logger.Error("Salvataggio di settings.json fallito.", ex);
@@ -462,11 +482,7 @@ public sealed class MainPresenter : IDisposable
     private void SaveShortcut(Shortcut? existing, ShortcutDraft draft)
     {
         var error = draft.Validate();
-        if (error is not null)
-        {
-            _view.ShowError(error);
-            return;
-        }
+        if (error is not null) { _view.ShowError(error); return; }
 
         try
         {
@@ -502,15 +518,10 @@ public sealed class MainPresenter : IDisposable
 
     // ------------------------------------------------------ drag & drop
 
-    /// <summary>
-    /// Politica del drop: una sola cartella valida → propone di impostarla come Cartella Utente;
-    /// file .py o più cartelle → li copia in <c>scripts\</c> come nuovi script del catalogo.
-    /// </summary>
     private void HandleScriptsDropped(IReadOnlyList<string> paths)
     {
         if (paths.Count == 0) return;
 
-        // Caso 1: singola cartella → Cartella Utente (se valida)
         if (paths.Count == 1 && Directory.Exists(paths[0]))
         {
             var candidate = paths[0];
@@ -529,7 +540,6 @@ public sealed class MainPresenter : IDisposable
             return;
         }
 
-        // Caso 2: file .py o più cartelle → import nel catalogo
         ImportScriptsFromPaths(paths);
     }
 
@@ -605,26 +615,18 @@ public sealed class MainPresenter : IDisposable
             _catalog.Refresh();
         }
         if (skipped.Count > 0)
-        {
             _view.AppendConsole($"Ignorati: {string.Join(", ", skipped)}", ConsoleLineKind.Info);
-        }
         if (errors.Count > 0)
-        {
             _view.ShowError("Alcuni script non sono stati importati:\n\n" + string.Join("\n", errors));
-        }
     }
 
     private static void CopyDirectory(string source, string destination)
     {
         Directory.CreateDirectory(destination);
         foreach (var file in Directory.EnumerateFiles(source))
-        {
             File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), overwrite: true);
-        }
         foreach (var dir in Directory.EnumerateDirectories(source))
-        {
             CopyDirectory(dir, Path.Combine(destination, Path.GetFileName(dir)));
-        }
     }
 
     // ------------------------------------------------------ chiusura
@@ -665,13 +667,8 @@ public sealed class MainPresenter : IDisposable
 
     private async void RunSafe(Func<Task> action, string context)
     {
-        try
-        {
-            await action().ConfigureAwait(true);
-        }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
-        {
-        }
+        try { await action().ConfigureAwait(true); }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
         catch (Exception ex)
         {
             _logger.Error($"{context}: errore non gestito.", ex);

@@ -43,9 +43,13 @@ internal static class Program
 
         var executor = new ProcessExecutor();
         var environment = new PythonEnvironmentManager(paths, new HttpFileDownloader(httpClient), executor, logger);
-        var mapper = PackageNameMapper.FromFile(paths.PackageMapFile);
-        var analyzer = new DependencyAnalyzerService(environment, executor, mapper, logger);
+
+        // Mapping import → distribuzione: singleton caricato una volta da package_map.json.
+        var mapping = DependencyMapping.FromFile(paths.PackageMapFile);
+
+        // PipPackageManager va creato PRIMA dell'analyzer: la cache dell'analyzer legge InstallGeneration.
         var packages = new PipPackageManager(environment, executor, logger);
+        var analyzer = new DependencyAnalyzerService(environment, executor, packages, mapping, logger);
         var provisioner = new DependencyProvisioner(analyzer, packages, logger);
         var runner = new ScriptRunner(environment, runLogger);
 

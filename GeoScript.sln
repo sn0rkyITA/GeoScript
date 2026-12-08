@@ -1,6 +1,6 @@
 Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 18
-VisualStudioVersion = 18.12.12412.261 stable
+VisualStudioVersion = 18.12.12412.261
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "GeoScript.Core", "src\GeoDesktop.Core\GeoScript.Core.csproj", "{7B1D2C10-4A55-4C0E-9E1B-0A1F5E6B1001}"
 EndProject
@@ -23,11 +23,12 @@ Global
 		{7B1D2C10-4A55-4C0E-9E1B-0A1F5E6B1002}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{7B1D2C10-4A55-4C0E-9E1B-0A1F5E6B1002}.Release|Any CPU.Build.0 = Release|Any CPU
 		{7B1D2C10-4A55-4C0E-9E1B-0A1F5E6B1003}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
-		{7B1D2C10-4A55-4C0E-9E1B-0A1F5E6B1003}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{7B1D2C10-4A55-4C0E-9E1B-0A1F5E6B1003}.Release|Any CPU.ActiveCfg = Release|Any CPU
-		{7B1D2C10-4A55-4C0E-9E1B-0A1F5E6B1003}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {BDC69D32-428F-485D-AFA6-BA83A7926569}
 	EndGlobalSection
 EndGlobal

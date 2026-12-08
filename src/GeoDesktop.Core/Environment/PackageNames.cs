@@ -1,90 +1,68 @@
-using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace GeoDesktop.Core.Environment;
 
-/// <summary>Normalizzazione dei nomi PyPI (PEP 503) e rimozione di specificatori di versione.</summary>
+/// <summary>Normalizzazione dei nomi PyPI (PEP 503) e parsing minimale dei requisiti (PEP 508).</summary>
 public static partial class PackageNames
 {
     [GeneratedRegex(@"[-_.]+", RegexOptions.CultureInvariant)]
     private static partial Regex Separators();
 
-    [GeneratedRegex(@"^\s*([A-Za-z0-9][A-Za-z0-9._\-]*)", RegexOptions.CultureInvariant)]
-    private static partial Regex LeadingName();
+    [GeneratedRegex(@"^\s*(?<name>[A-Za-z0-9][A-Za-z0-9._\-]*)\s*(?<spec>[<>=!~].*)?\s*$", RegexOptions.CultureInvariant)]
+    private static partial Regex RequirementPattern();
 
-    /// <summary>"Pillow>=10" → "pillow"; "opencv_python" → "opencv-python".</summary>
-    public static string Normalize(string requirement)
+    /// <summary>Parsing minimale: "Pillow>=10,<12" → ("pillow", ">=10,<12").</summary>
+    public static bool TryParse(string requirement, out string name, out string? versionSpecifier)
     {
-        var match = LeadingName().Match(requirement);
-        var name = match.Success ? match.Groups[1].Value : requirement.Trim();
-        return Separators().Replace(name, "-").ToLowerInvariant();
-    }
-}
-
-/// <summary>Mappa il nome di import Python sul nome del pacchetto PyPI quando differiscono.</summary>
-public sealed class PackageNameMapper
-{
-    private static readonly IReadOnlyDictionary<string, string> Defaults = new Dictionary<string, string>(StringComparer.Ordinal)
-    {
-        ["cv2"] = "opencv-python",
-        ["PIL"] = "Pillow",
-        ["sklearn"] = "scikit-learn",
-        ["skimage"] = "scikit-image",
-        ["yaml"] = "PyYAML",
-        ["bs4"] = "beautifulsoup4",
-        ["dateutil"] = "python-dateutil",
-        ["dotenv"] = "python-dotenv",
-        ["serial"] = "pyserial",
-        ["usb"] = "pyusb",
-        ["zmq"] = "pyzmq",
-        ["jwt"] = "PyJWT",
-        ["git"] = "GitPython",
-        ["magic"] = "python-magic",
-        ["docx"] = "python-docx",
-        ["pptx"] = "python-pptx",
-        ["fitz"] = "PyMuPDF",
-        ["attr"] = "attrs",
-        ["Crypto"] = "pycryptodome",
-        ["OpenGL"] = "PyOpenGL",
-        ["mpl_toolkits"] = "matplotlib",
-        ["win32api"] = "pywin32",
-        ["win32con"] = "pywin32",
-        ["win32com"] = "pywin32",
-        ["win32gui"] = "pywin32",
-        ["pythoncom"] = "pywin32",
-        ["pywintypes"] = "pywin32",
-    };
-
-    private readonly Dictionary<string, string> _map;
-
-    public PackageNameMapper(IEnumerable<KeyValuePair<string, string>>? overrides = null)
-    {
-        _map = new Dictionary<string, string>(Defaults, StringComparer.Ordinal);
-        if (overrides is null) return;
-        foreach (var (key, value) in overrides)
-        {
-            if (!string.IsNullOrWhiteSpace(key) && !string.IsNullOrWhiteSpace(value)) _map[key] = value;
-        }
+        name = string.Empty;
+        versionSpecifier = null;
+        if (string.IsNullOrWhiteSpace(requirement)) return false;
+        var match = RequirementPattern().Match(requirement);
+        if (!match.Success) return false;
+        name = Separators().Replace(match.Groups["name"].Value, "-").ToLowerInvariant();
+        if (match.Groups["spec"].Success)
+            versionSpecifier = match.Groups["spec"].Value.Trim();
+        return true;
     }
 
-    /// <summary>Crea il mapper includendo le eventuali sostituzioni utente da <c>package_map.json</c> ({"import":"pacchetto"}).</summary>
-    public static PackageNameMapper FromFile(string path)
+    /// <summary>Normalizza un nome/requisito; input non interpretabile → stringa vuota (da validare con TryParse).</summary>
+    public static string Normalize(string requirement) =>
+        TryParse(requirement, out var name, out _) ? name : string.Empty;
+
+    /// <summary>True se la specifica (es. "&gt;=10", "==1.2.*") è soddisfatta dalla versione installata.</summary>
+    public static bool VersionSatisfies(string installedVersion, string? versionSpecifier)
     {
-        if (!File.Exists(path)) return new PackageNameMapper();
-        try
+        if (string.IsNullOrWhiteSpace(versionSpecifier)) return true;
+        if (!Version.TryParse(installedVersion, out var installed)) return false;
+
+        foreach (var raw in versionSpecifier.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            var overrides = JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path));
-            return new PackageNameMapper(overrides);
+            if (!TryEvaluate(installed, raw)) return false;
         }
-        catch (Exception ex) when (ex is JsonException or IOException)
-        {
-            return new PackageNameMapper();
-        }
+        return true;
     }
 
-    public string Map(string importName)
+    private static bool TryEvaluate(Version installed, string clause)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(importName);
-        return _map.TryGetValue(importName, out var package) ? package : importName;
+        if (clause.StartsWith(">=", StringComparison.Ordinal))
+            return Version.TryParse(TrimWildcard(clause[2..]), out var v) && installed >= v;
+        if (clause.StartsWith("<=", StringComparison.Ordinal))
+            return Version.TryParse(TrimWildcard(clause[2..]), out var v) && installed <= v;
+        if (clause.StartsWith("==", StringComparison.Ordinal))
+            return Version.TryParse(TrimWildcard(clause[2..]), out var v) && installed == v;
+        if (clause.StartsWith("!=", StringComparison.Ordinal))
+            return Version.TryParse(TrimWildcard(clause[2..]), out var v) && installed != v;
+        if (clause.StartsWith(">", StringComparison.Ordinal))
+            return Version.TryParse(TrimWildcard(clause[1..]), out var v) && installed > v;
+        if (clause.StartsWith("<", StringComparison.Ordinal))
+            return Version.TryParse(TrimWildcard(clause[1..]), out var v) && installed < v;
+        // Specificatori non riconosciuti (es. ~=): prudenzialmente non soddisfatto.
+        return false;
+    }
+
+    private static string TrimWildcard(string value)
+    {
+        var trimmed = value.Trim();
+        return trimmed.EndsWith(".*", StringComparison.Ordinal) ? trimmed[..^2] : trimmed;
     }
 }
