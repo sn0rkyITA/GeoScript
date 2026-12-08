@@ -1,4 +1,4 @@
-# GeoDesktop
+# GeoScript
 
 Launcher portable per Windows (C# .NET 8, Windows Forms) che esegue script Python (`.py`) su macchine
 senza Python installato. Nessuna modifica a registro o variabili d'ambiente: tutto vive nella cartella dell'app.
@@ -6,25 +6,25 @@ senza Python installato. Nessuna modifica a registro o variabili d'ambiente: tut
 ## Struttura della soluzione
 
 ```
-GeoDesktop.sln
-├── src/GeoDesktop.Core        (net8.0, senza dipendenze UI → testabile ovunque)
+GeoScript.sln
+├── src/GeoScript.Core        (net8.0, senza dipendenze UI → testabile ovunque)
 │   ├── Infrastructure         AppPaths, logger a rotazione, downloader atomico, esecuzione processi
 │   ├── Environment            runtime Python embeddable, patch ._pth, AST, pip, provisioning
 │   ├── Catalog                catalogo scripts\ (FileSystemWatcher), Avvio Veloce (JSON)
 │   ├── Execution              ScriptRunner (Process senza finestra, stdout/stderr, kill dell'albero)
 │   └── Presentation           IMainView (Passive View) + MainPresenter (MVP)
-├── src/GeoDesktop.App         (net8.0-windows, WinForms) → GeoDesktop.exe
+├── src/GeoScript.App         (net8.0-windows, WinForms) → GeoDesktop.exe
 │   ├── Views                  MainForm, ShortcutConfigDialog, selettori Elenco/ComboBox/Menu (sempre visibili e sincronizzati)
 │   └── Controls               QuickLaunchPanel, IconLoader
-├── tests/GeoDesktop.Core.Tests  harness eseguibile (nessun pacchetto NuGet)
+├── tests/GeoScript.Core.Tests  harness eseguibile (nessun pacchetto NuGet)
 └── scripts/                   script di esempio copiati accanto all'exe
 ```
 
 ## Build e pubblicazione (Visual Studio 2022+ / .NET 8 SDK, su Windows)
 
 ```
-dotnet build GeoDesktop.sln -c Release
-dotnet publish src/GeoDesktop.App -c Release -r win-x64 -o publish
+dotnet build GeoScript.sln -c Release
+dotnet publish src/GeoScript.App -c Release -r win-x64 -o publish
 ```
 
 * Default: **framework-dependent**, exe di pochi MB, richiede il *.NET 8 Desktop Runtime* sul client.
@@ -50,7 +50,7 @@ pip) scaricando da python.org / bootstrap.pypa.io. Serve la rete **solo** per qu
 ## Test
 
 ```
-dotnet run --project tests/GeoDesktop.Core.Tests
+dotnet run --project tests/GeoScript.Core.Tests
 ```
 Include test di integrazione con un vero interprete (`python3`, oppure `GEODESKTOP_TEST_PYTHON=<percorso>`).
 
